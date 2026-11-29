@@ -9,6 +9,7 @@ import {
   anthropicKey,
   carsonBook,
   hasSlateLines,
+  hypeWriteup,
   mockPicks,
   pickAlreadySaved,
   pickPrompt,
@@ -236,7 +237,10 @@ test("the prompt treats Carson's book as context and bans recapping the row", ()
   assert.match(prompt.system, /Do not auto-pick the biggest deltas/);
   assert.match(prompt.system, /Do not write a math brief/);
   assert.match(prompt.system, /You may disagree/);
-  assert.match(prompt.system, /handicapper talking to him/);
+  assert.match(prompt.system, /grounded in the slate data and his book/);
+  assert.match(prompt.system, /Do not write a punchy aside after a dash/);
+  assert.match(prompt.system, /disrespectful, sneaky value, books haven't caught up, or running it back/);
+  assert.match(prompt.system, /Do not invent defense, role, or matchup color that is not on the board/);
   assert.match(prompt.system, /Do not restate the projection, line, delta, minutes, last-15, spread, or total/);
   assert.match(prompt.system, /must not be the writeup/);
   assert.match(prompt.system, /Do not invent news/);
@@ -287,7 +291,8 @@ test("a configured key calls Claude Opus and keeps only valid picks", withAnthro
       content: [{
         type: "text",
         text: JSON.stringify([
-          { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 20, units: 2, why: "I'd take Amy over the rest of this slate — the role is real tonight, even if you usually pass on this name." },
+          { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 20, units: 2, why: "I'd take Amy over the rest of this slate. You usually pass on this name." },
+          { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 20, units: 2, why: "I'd take Amy here — this line is disrespectful." },
           { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 20, units: 2, why: "Projection 20.5 vs the 20 line, starting, 33 minutes, last-15 18 PPG." },
           { player_id: "out", game_id: "g-a", player_name: "Out Player", stat: "points", side: "over", line: 20, units: 2, why: "Skip me." },
           { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 99, units: 2, why: "Wrong line." },
@@ -355,14 +360,28 @@ test("a writeup that recaps the board row is dropped", () => {
     impliedSide: "over",
   });
   assert.equal(restatesWriteup("16.5 vs 10.5, starting, 28 minutes, last-15 8 PPG.", turner), true);
-  assert.equal(restatesWriteup("I'd fade the rest of this slate for Turner. Role is there; the hesitation is the recent scoring.", turner), false);
+  assert.equal(restatesWriteup("I'd fade the rest of this slate for Turner. You usually pass on this name.", turner), false);
   const accepted = acceptPicks([
     { player_id: "turner", game_id: "g1", player_name: "Myles Turner", stat: "points", side: "over", line: 10.5, units: 1, why: "16.5 vs 10.5, starting, 28 minutes, last-15 8 PPG." },
-    { player_id: "turner", game_id: "g1", player_name: "Myles Turner", stat: "points", side: "over", line: 10.5, units: 2, why: "I'd fade the rest of this slate for Turner. Role is there; the hesitation is the recent scoring." },
+    { player_id: "turner", game_id: "g1", player_name: "Myles Turner", stat: "points", side: "over", line: 10.5, units: 2, why: "I'd fade the rest of this slate for Turner. You usually pass on this name." },
   ], [turner]);
   assert.equal(accepted.length, 1);
   assert.equal(accepted[0]?.units, 2);
   assert.match(accepted[0]?.why ?? "", /fade the rest/);
+});
+
+test("a punchy after-dash aside is dropped", () => {
+  const nembhard = pickRow({ player: "Andrew Nembhard", playerId: "nembhard" });
+  assert.equal(hypeWriteup("I'd take Nembhard here — this line is disrespectful."), true);
+  assert.equal(hypeWriteup("Sneaky value on the over."), true);
+  assert.equal(hypeWriteup("I'd take Nembhard here versus the rest of this slate. You usually fade this name."), false);
+  const accepted = acceptPicks([
+    { player_id: "nembhard", game_id: "g1", player_name: "Andrew Nembhard", stat: "points", side: "over", line: 20, units: 1, why: "I'd take Nembhard here — this line is disrespectful." },
+    { player_id: "nembhard", game_id: "g1", player_name: "Andrew Nembhard", stat: "points", side: "over", line: 20, units: 2, why: "I'd take Nembhard here versus the rest of this slate. You usually fade this name." },
+  ], [nembhard]);
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0]?.units, 2);
+  assert.doesNotMatch(accepted[0]?.why ?? "", /disrespectful/);
 });
 
 test("Carson's book is his saved bets, not weights", () => {
