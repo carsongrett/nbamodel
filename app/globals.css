@@ -309,6 +309,7 @@ details.step-line > summary::marker { content: ""; }
 .tone-ink { border-top-color: var(--ink); }
 
 .homework { margin-bottom: 14px; }
+.homework-note + .homework-empty { margin-top: 8px; }
 .homework-empty { margin: 0; }
 .homework-row + .homework-row { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
 .homework-who { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }

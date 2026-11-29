@@ -77,6 +77,17 @@ export function readProjectEnv(directory: string): EnvFileReport {
   return { directory, files, names: Object.keys(merged), key, source: key ? source : null };
 }
 
+/** One named value from .env then .env.local. Empty means the name is missing. */
+export function projectEnvValue(name: string, directory = projectDir()): string | null {
+  const merged: Record<string, string> = {};
+  for (const file of FILE_NAMES) {
+    const path = join(directory, file);
+    if (!existsSync(path)) continue;
+    Object.assign(merged, parseEnvText(decodeEnv(readFileSync(path))));
+  }
+  return merged[name]?.trim() || null;
+}
+
 export function bettingProsKeyIssue(report: EnvFileReport): string {
   if (report.files.length === 0) {
     return `No .env.local or .env in ${report.directory}. Put .env.local next to package.json. One line: BETTINGPROS_API_KEY= followed by the key.`;
