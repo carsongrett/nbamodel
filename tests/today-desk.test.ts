@@ -103,9 +103,13 @@ test("Projections and Lines ask first, and the other buttons do not", () => {
   assert.match(actions, /className="primary" type="button" disabled=\{busy\} onClick=\{\(\) => askToRun\("Projections"/);
   assert.match(actions, /className="primary" type="button" disabled=\{busy\} onClick=\{\(\) => askToRun\("Lines"/);
   assert.match(actions, /className="primary" type="button" disabled=\{busy\} onClick=\{\(\) => void checkLineups\(\)\}>Injury\/lineup check/);
+  assert.match(actions, /className="primary" type="button" disabled=\{busy \|\| !slateReady\} onClick=\{\(\) => void selectPicks\(\)\}>Select picks/);
+  assert.doesNotMatch(actions, /askToRun\("Select picks"/);
   assert.doesNotMatch(actions, /secondary/);
   assert.doesNotMatch(actions, /Research Slate/);
   assert.doesNotMatch(actions, /\/api\/research/);
+  assert.doesNotMatch(actions, /Highest deltas/);
+  assert.doesNotMatch(actions, /highestDeltas/);
 
   const dialog = between(today, 'role="dialog"', "aboutOpen ? <AboutDesk");
   assert.match(dialog, /Run \{pendingRun\.label\}\?/);
@@ -163,6 +167,25 @@ test("the status line names Projections or Lines, never a player count", () => {
   assert.doesNotMatch(check, /labeled/);
 
   assert.match(today, /put\("\/api\/bets"/);
+});
+
+test("select picks sits on Today, not inside Highest deltas, and Accept uses the bet path", () => {
+  const homeworkAt = today.indexOf("<HomeworkPanel");
+  const picksAt = today.indexOf("<PicksPanel");
+  const listAt = today.indexOf('<div className="game-list">');
+  const highestAt = today.indexOf("Highest deltas");
+  assert.ok(picksAt > 0 && picksAt < homeworkAt && homeworkAt < listAt);
+  assert.ok(highestAt > listAt);
+  assert.match(today, /const slateReady/);
+  assert.match(today, /fetch\("\/api\/picks"/);
+  assert.match(today, /async function acceptPick/);
+  assert.match(today, /fetch\("\/api\/bets"/);
+  assert.match(today, /units: pick\.units/);
+  assert.doesNotMatch(today, /askToRun\("Select picks"/);
+  const highest = between(today, "Highest deltas", "</details>");
+  assert.doesNotMatch(highest, /Select picks/);
+  assert.doesNotMatch(highest, /Proposed picks/);
+  assert.doesNotMatch(highest, /\/api\/picks/);
 });
 
 test("the Import card is off the Today page", () => {

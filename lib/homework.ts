@@ -127,16 +127,28 @@ function lastFifteenMean(
   return recent.reduce((sum, log) => sum + (value(log) as number), 0) / recent.length;
 }
 
+/** Mean of the last 15 stored games that have minutes. Fewer than 15 uses what exists. Whole minutes, .5 up. */
+export function lastFifteenMpg(logs: readonly HomeworkLog[], playerName: string, teamId = ""): number | null {
+  const mean = lastFifteenMean(logs, playerName, teamId, (log) => log.minutes);
+  return mean == null ? null : Number(minuteText(mean));
+}
+
+/** Mean of the last 15 stored games that have points. Fewer than 15 uses what exists. Whole points, .5 up. */
+export function lastFifteenPpg(logs: readonly HomeworkLog[], playerName: string, teamId = ""): number | null {
+  const mean = lastFifteenMean(logs, playerName, teamId, (log) => log.points);
+  return mean == null ? null : Number(minuteText(mean));
+}
+
 /** Mean of the last 15 stored games that have minutes. Fewer than 15 uses what exists. */
 export function lastFifteenMpgLabel(logs: readonly HomeworkLog[], playerName: string, teamId = ""): string | null {
-  const mean = lastFifteenMean(logs, playerName, teamId, (log) => log.minutes);
-  return mean == null ? null : `${minuteText(mean)} mpg`;
+  const mpg = lastFifteenMpg(logs, playerName, teamId);
+  return mpg == null ? null : `${mpg} mpg`;
 }
 
 /** Mean of the last 15 stored games that have points. Fewer than 15 uses what exists. */
 export function lastFifteenPpgLabel(logs: readonly HomeworkLog[], playerName: string, teamId = ""): string | null {
-  const mean = lastFifteenMean(logs, playerName, teamId, (log) => log.points);
-  return mean == null ? null : `${minuteText(mean)} ppg`;
+  const ppg = lastFifteenPpg(logs, playerName, teamId);
+  return ppg == null ? null : `${ppg} ppg`;
 }
 
 function splitRole(note: string | null): { role: string | null; injury: string | null } {

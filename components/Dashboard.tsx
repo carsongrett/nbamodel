@@ -7,9 +7,11 @@ import { highestDeltas } from "../lib/highest-deltas";
 import { candidatesFromSlate, homeworkRows, type HomeworkLog } from "../lib/homework";
 import { lineupPlayer, noteForPlayer, type LineupTeam } from "../lib/sources/rotowire-lineups";
 import { clockInstant, runClock } from "../lib/updated";
+import type { ProposedPick } from "../lib/picks";
 import AboutDesk from "./AboutDesk";
 import DeskNav from "./DeskNav";
 import HomeworkPanel, { LineupBreakout } from "./HomeworkPanel";
+import PicksPanel from "./PicksPanel";
 import Trace from "./Trace";
 
 type Board = SlateView & { priorGames?: HomeworkLog[] };
@@ -177,6 +179,9 @@ export default function Dashboard({
   const [lineupTeams, setLineupTeams] = useState<LineupTeam[] | null>(null);
   const [gameLineupId, setGameLineupId] = useState<string | null>(null);
   const [pendingRun, setPendingRun] = useState<{ label: string; url: string; pending: string } | null>(null);
+  const [proposedPicks, setProposedPicks] = useState<ProposedPick[] | null>(null);
+  const [picksMessage, setPicksMessage] = useState<string | null>(null);
+  const [savedPickKeys, setSavedPickKeys] = useState<string[]>([]);
 
   useEffect(() => {
     if (window.location.hash === "#about") setAboutOpen(true);
@@ -251,6 +256,72 @@ export default function Dashboard({
     setPendingRun({ label, url, pending });
   }
 
+  async function selectPicks() {
+    setBusy(true);
+    try {
+      const response = await fetch("/api/picks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ date, lineups: lineupTeams }),
+      });
+      const text = await response.text();
+      let body: { ok?: boolean; error?: string; message?: string; picks?: ProposedPick[] };
+      try {
+        body = text ? JSON.parse(text) as { ok?: boolean; error?: string; message?: string; picks?: ProposedPick[] } : {};
+      } catch {
+        setFault(response.ok ? "Select picks did not return a result." : `Request failed (${response.status}).`);
+        return;
+      }
+      if (!response.ok || body.ok === false) {
+        setFault(body.error || body.message || "Select picks failed.");
+        return;
+      }
+      setProposedPicks(body.picks ?? []);
+      setPicksMessage(body.message ?? null);
+      setSavedPickKeys([]);
+      setFault(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function acceptPick(pick: ProposedPick) {
+    const source = payload?.slate?.rows.find((row) => row.playerId === pick.playerId && row.gameId === pick.gameId);
+    const current = source?.stats[pick.stat].units;
+    if (current != null && current > 0) {
+      setFault("That bet is already saved.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const response = await fetch("/api/bets", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ date, playerId: pick.playerId, gameId: pick.gameId, stat: pick.stat, units: pick.units }),
+      });
+      const text = await response.text();
+      let payloadBody: Payload;
+      try {
+        payloadBody = text ? JSON.parse(text) as Payload : {};
+      } catch {
+        setFault(response.ok ? "The bet did not return a result." : `Request failed (${response.status}).`);
+        return;
+      }
+      if (payloadBody.slate) {
+        setPayload(payloadBody);
+        setSettings(settingsForSliders(payloadBody.slate.settings));
+      }
+      if (!response.ok || payloadBody.ok === false) {
+        setFault(payloadBody.error || payloadBody.message || `Request failed (${response.status}).`);
+        return;
+      }
+      setSavedPickKeys((keys) => [...keys, `${pick.playerId}|${pick.gameId}|${pick.stat}`]);
+      setFault(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function checkLineups() {
     setBusy(true);
     try {
@@ -293,6 +364,7 @@ export default function Dashboard({
   }
 
   const slate = payload?.slate;
+  const slateReady = (slate?.rows ?? []).some((row) => STATS.some((item) => row.stats[item.id].projection != null && row.stats[item.id].line != null));
   const clock = runClock({ running, projectionsAt, linesAt });
   const games = useMemo(() => {
     const rows = (slate?.rows ?? []).filter((row) => (teamId ? row.teamId === teamId : true) && !row.stats[stat].blockReason);
@@ -377,6 +449,7 @@ export default function Dashboard({
         <button className="primary" type="button" disabled={busy} onClick={() => askToRun("Projections", "/api/projections", "Loading projections…")}>Projections</button>
         <button className="primary" type="button" disabled={busy} onClick={() => askToRun("Lines", "/api/consensus", "Loading lines…")}>Lines</button>
         <button className="primary" type="button" disabled={busy} onClick={() => void checkLineups()}>Injury/lineup check</button>
+        <button className="primary" type="button" disabled={busy || !slateReady} onClick={() => void selectPicks()}>Select picks</button>
       </div>
 
       <section className="status" aria-live="polite">
@@ -395,6 +468,14 @@ export default function Dashboard({
           </ul>
         ) : null}
       </section>
+
+      <PicksPanel
+        picks={proposedPicks ?? []}
+        message={picksMessage}
+        busy={busy}
+        savedKeys={new Set(savedPickKeys)}
+        onAccept={(pick) => void acceptPick(pick)}
+      />
 
       <HomeworkPanel
         rows={homework}
@@ -461,10 +542,12 @@ export default function Dashboard({
                     const cell = row.stats[stat];
                     const key = `${row.playerId}|${row.gameId}`;
                     const spot = lineupSpot(row.teamId, row.playerName);
+                    const proposed = (proposedPicks ?? []).some((pick) => pick.playerId === row.playerId && pick.gameId === row.gameId && pick.stat === stat);
                     return (
                       <tr key={key}>
                         <td>
                           <GamePlayerName name={row.playerName} note={spot.note} position={spot.position} />
+                          {proposed ? <div className="flags"><span className="flag">Proposed</span></div> : null}
                           {cell.flags.filter((flag) => flag.includes("missing") && flag.includes("baseline")).map((flag) => (
                             <div className="meta" key={flag}>{flag}</div>
                           ))}

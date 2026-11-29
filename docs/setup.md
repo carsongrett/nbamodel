@@ -39,12 +39,17 @@ Copy `.env.example` to `.env.local` in the same folder as `package.json`. Leave 
 | `RESEARCH_API_BASE_URL` | Defaults to `https://api.openai.com/v1` |
 | `RESEARCH_MODEL` | Defaults to `gpt-4.1-mini` |
 | `RESEARCH_WEB_TOOL` | Defaults to `web_search` |
+| `ANTHROPIC_API_KEY` | Server-only Claude key for Select picks. Absent means mock picks. Nothing is saved until Accept |
+| `ANTHROPIC_API_BASE_URL` | Defaults to `https://api.anthropic.com` |
+| `ANTHROPIC_MODEL` | Defaults to `claude-opus-4-5` |
 
 Login appears only when the public URL, anon key, and owner email are all set. There is no sign-up route. In the Supabase dashboard, disable public sign-ups and create one user whose email matches `OWNER_EMAIL`.
 
 Storage uses Supabase only when the URL and service role key are set. Otherwise the app writes `data/local-store.json`. That file is local to the machine. On Vercel, set the Supabase variables so data survives between instances. The browser never holds the service role key.
 
 Projections calls the provider once for the homework eight. If the provider or key is missing, or the provider name is not `openai`, that call is skipped and the homework note stays blank. A sentence is kept only when it has a real http or https source. Web pages are passed to the model as untrusted data. The Research list still stores notes from `/api/research`. A minutes suggestion does not replace SportsLine minutes.
+
+**Select picks** sends the loaded slate to Claude Opus. Set `ANTHROPIC_API_KEY` on the server. Without it, the desk returns labeled mock picks so the page still runs. Proposed picks are not saved until Accept, which writes units through the existing bet path. Out and Blocked rows are skipped. The projection formula does not change.
 
 Nothing is scheduled. Projections, Lines, and imports are manual. The next **Projections** is what writes the earlier box scores.
 
