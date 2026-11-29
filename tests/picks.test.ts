@@ -13,9 +13,11 @@ import {
   mockPicks,
   pickAlreadySaved,
   pickPrompt,
+  pickTools,
   requestPicks,
   restatesWriteup,
   rowEligible,
+  runPickTool,
   slateRowsForPicks,
   type PickSlateRow,
 } from "../lib/picks.ts";
@@ -88,6 +90,9 @@ test("select picks is a Today action and Accept uses the existing bet save", () 
   assert.doesNotMatch(picksSource, /setBetUnits/);
   assert.doesNotMatch(picksSource, /dvpPointsStrength|minutesPointsStrength/);
   assert.match(route, /carsonBook\(db\)/);
+  assert.match(route, /maxDuration = 60/);
+  assert.match(picksSource, /list_slate/);
+  assert.match(picksSource, /submit_picks/);
 });
 
 test("slate rows carry board numbers and tags, not invented news", () => {
@@ -220,35 +225,24 @@ test("mock picks are not the biggest deltas", () => {
   assert.equal(mock.every((row) => /not a recap/i.test(row.why)), true);
 });
 
-test("the prompt treats Carson's book as context and bans recapping the row", () => {
-  const book = [{
-    date: "2026-11-04",
-    player: "Myles Turner",
-    team: "MIL",
-    stat: "points" as const,
-    side: "under" as const,
-    units: 2,
-    line: 11.5,
-    result: "loss" as const,
-  }];
-  const prompt = pickPrompt(DATE, [pickRow()], book);
+test("the prompt is a tool-using agent and does not dump the slate", () => {
+  const prompt = pickPrompt(DATE);
+  const tools = pickTools().map((tool) => tool.name);
+  assert.deepEqual(tools, ["list_slate", "player_row", "carson_book", "game_card", "submit_picks"]);
+  assert.match(prompt.system, /tool-using agent/);
   assert.match(prompt.system, /Carson's book is his actual saved bets/);
-  assert.match(prompt.system, /context, not weights, multipliers/);
+  assert.match(prompt.system, /Context, not weights, multipliers/);
   assert.match(prompt.system, /Do not auto-pick the biggest deltas/);
   assert.match(prompt.system, /Do not write a math brief/);
   assert.match(prompt.system, /You may disagree/);
-  assert.match(prompt.system, /grounded in the slate data and his book/);
+  assert.match(prompt.system, /cites what you actually looked at/);
   assert.match(prompt.system, /Do not write a punchy aside after a dash/);
-  assert.match(prompt.system, /disrespectful, sneaky value, books haven't caught up, or running it back/);
-  assert.match(prompt.system, /Do not invent defense, role, or matchup color that is not on the board/);
-  assert.match(prompt.system, /Do not restate the projection, line, delta, minutes, last-15, spread, or total/);
-  assert.match(prompt.system, /must not be the writeup/);
-  assert.match(prompt.system, /Do not invent news/);
-  assert.match(prompt.system, /Skip every row tagged Out or Blocked/);
-  assert.match(prompt.user, /Carson's book/);
-  assert.match(prompt.user, /Myles Turner/);
-  assert.match(prompt.user, /Amy Small/);
-  assert.match(prompt.user, /"last15Mpg":32/);
+  assert.match(prompt.system, /running the show/);
+  assert.match(prompt.system, /There is no usage, FGA, or defense field/);
+  assert.match(prompt.system, /must not be the why/);
+  assert.match(prompt.system, /Skip Out and Blocked/);
+  assert.match(prompt.user, /Use tools to inspect, then submit_picks/);
+  assert.doesNotMatch(prompt.user, /Amy Small|"last15Mpg"/);
   assert.doesNotMatch(prompt.system, /edge \*|delta \*|multiply the/i);
   assert.doesNotMatch(JSON.stringify(prompt), /test-key/);
 });
@@ -279,48 +273,76 @@ test("a missing Anthropic key returns mock picks and does not fetch", async () =
   }
 });
 
-test("a configured key calls Claude Opus and keeps only valid picks", withAnthropicEnv(async () => {
+test("a configured key runs a tool loop then keeps only valid picks", withAnthropicEnv(async () => {
   const rows = [
     pickRow({ player: "Amy Small", playerId: "amy", gameId: "g-a" }),
     pickRow({ player: "Out Player", playerId: "out", gameId: "g-a", out: true, tags: ["Out"] }),
   ];
-  const requests: { url: string; init: RequestInit | undefined }[] = [];
-  globalThis.fetch = async (input, init) => {
-    requests.push({ url: String(input), init });
-    return new Response(JSON.stringify({
-      content: [{
-        type: "text",
-        text: JSON.stringify([
-          { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 20, units: 2, why: "I'd take Amy over the rest of this slate. You usually pass on this name." },
-          { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 20, units: 2, why: "I'd take Amy here — this line is disrespectful." },
-          { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 20, units: 2, why: "Projection 20.5 vs the 20 line, starting, 33 minutes, last-15 18 PPG." },
-          { player_id: "out", game_id: "g-a", player_name: "Out Player", stat: "points", side: "over", line: 20, units: 2, why: "Skip me." },
-          { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 99, units: 2, why: "Wrong line." },
-        ]),
-      }],
-    }), { status: 200, headers: { "Content-Type": "application/json" } });
-  };
-  const result = await requestPicks(rows, DATE, [{
+  const book = [{
     date: "2026-11-04",
     player: "Myles Turner",
     team: "MIL",
-    stat: "points",
-    side: "under",
+    stat: "points" as const,
+    side: "under" as const,
     units: 2,
     line: 11.5,
-    result: "loss",
-  }]);
+    result: "loss" as const,
+  }];
+  const requests: { url: string; init: RequestInit | undefined }[] = [];
+  const replies = [
+    {
+      content: [{ type: "tool_use", id: "1", name: "list_slate", input: {} }],
+      stop_reason: "tool_use",
+    },
+    {
+      content: [
+        { type: "tool_use", id: "2", name: "player_row", input: { player_id: "amy", game_id: "g-a" } },
+        { type: "tool_use", id: "3", name: "carson_book", input: {} },
+        { type: "tool_use", id: "4", name: "game_card", input: { game_id: "g-a" } },
+      ],
+      stop_reason: "tool_use",
+    },
+    {
+      content: [{
+        type: "tool_use",
+        id: "5",
+        name: "submit_picks",
+        input: {
+          picks: [
+            { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 20, units: 2, why: "I'd take Amy over the rest of this slate. You usually pass on this name." },
+            { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 20, units: 2, why: "I'd take Amy here — this line is disrespectful." },
+            { player_id: "out", game_id: "g-a", player_name: "Out Player", stat: "points", side: "over", line: 20, units: 2, why: "Skip me." },
+            { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 99, units: 2, why: "Wrong line." },
+          ],
+        },
+      }],
+      stop_reason: "tool_use",
+    },
+  ];
+  globalThis.fetch = async (input, init) => {
+    const index = requests.length;
+    requests.push({ url: String(input), init });
+    return new Response(JSON.stringify(replies[index] ?? { content: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  const result = await requestPicks(rows, DATE, book);
   assert.equal(result.source, "anthropic");
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, 3);
   assert.match(requests[0].url, /\/v1\/messages$/);
-  const headers = new Headers(requests[0].init?.headers);
-  assert.equal(headers.get("x-api-key"), "test-key");
-  const body = JSON.parse(String(requests[0].init?.body)) as { model: string; system: string; messages: { content: string }[] };
-  assert.equal(body.model, "claude-opus-4-5");
-  assert.match(body.system, /Do not auto-pick the biggest deltas/);
-  assert.match(body.system, /must not be the writeup/);
-  assert.match(body.messages[0]?.content ?? "", /Carson's book/);
-  assert.match(body.messages[0]?.content ?? "", /Myles Turner/);
+  const first = JSON.parse(String(requests[0].init?.body)) as { model: string; system: string; tools: { name: string }[]; messages: { content: string }[] };
+  assert.equal(first.model, "claude-opus-4-5");
+  assert.deepEqual(first.tools.map((tool) => tool.name), ["list_slate", "player_row", "carson_book", "game_card", "submit_picks"]);
+  assert.match(first.system, /tool-using agent/);
+  assert.doesNotMatch(first.messages[0]?.content ?? "", /"last15Mpg"|Myles Turner/);
+  const second = JSON.parse(String(requests[1].init?.body)) as { messages: { role: string; content: unknown }[] };
+  assert.match(JSON.stringify(second.messages), /list_slate/);
+  const toolResults = JSON.stringify(second.messages.at(-1)?.content);
+  assert.doesNotMatch(toolResults, /"last15Mpg":/);
+  const third = JSON.parse(String(requests[2].init?.body)) as { messages: { role: string; content: unknown }[] };
+  assert.match(JSON.stringify(third.messages), /player_row|carson_book|game_card/);
+  assert.match(JSON.stringify(third.messages), /Myles Turner/);
   assert.deepEqual(result.picks.map((row) => row.playerName), ["Amy Small"]);
   assert.equal(result.picks[0]?.units, 2);
   assert.match(result.picks[0]?.why ?? "", /I'd take Amy/);
@@ -374,6 +396,8 @@ test("a punchy after-dash aside is dropped", () => {
   const nembhard = pickRow({ player: "Andrew Nembhard", playerId: "nembhard" });
   assert.equal(hypeWriteup("I'd take Nembhard here — this line is disrespectful."), true);
   assert.equal(hypeWriteup("Sneaky value on the over."), true);
+  assert.equal(hypeWriteup("Nembhard's been running the show in Indiana."), true);
+  assert.equal(hypeWriteup("Caruso's been more aggressive looking for his shot in OKC's system."), true);
   assert.equal(hypeWriteup("I'd take Nembhard here versus the rest of this slate. You usually fade this name."), false);
   const accepted = acceptPicks([
     { player_id: "nembhard", game_id: "g1", player_name: "Andrew Nembhard", stat: "points", side: "over", line: 20, units: 1, why: "I'd take Nembhard here — this line is disrespectful." },
@@ -431,4 +455,32 @@ test("Carson's book is his saved bets, not weights", () => {
     { date: "2026-11-04", player: "Myles Turner", team: "MIL", stat: "points", side: "over", units: 2, line: 11.5, result: "loss" },
   ]);
   assert.equal("projection" in book[0], false);
+});
+
+test("pick tools read the store and list_slate does not dump last-15", () => {
+  const amy = pickRow({ player: "Amy Small", playerId: "amy", gameId: "g-a", last15Ppg: 18, minutes: 33, spread: -3.5, total: 226.5 });
+  const out = pickRow({ player: "Out Player", playerId: "out", gameId: "g-a", out: true, tags: ["Out"] });
+  const book = [{
+    date: "2026-11-04",
+    player: "Amy Small",
+    team: "DAL",
+    stat: "points" as const,
+    side: "over" as const,
+    units: 2,
+    line: 20,
+    result: "win" as const,
+  }];
+  const listed = runPickTool("list_slate", {}, { rows: [amy, out], book }) as Record<string, unknown>[];
+  assert.deepEqual(listed.map((row) => row.player), ["Amy Small"]);
+  assert.equal("last15Mpg" in listed[0], false);
+  assert.equal("projection" in listed[0], false);
+  assert.equal("minutes" in listed[0], false);
+  const player = runPickTool("player_row", { player_id: "amy", game_id: "g-a" }, { rows: [amy, out], book }) as PickSlateRow[];
+  assert.equal(player[0]?.last15Ppg, 18);
+  assert.equal(player[0]?.minutes, 33);
+  const game = runPickTool("game_card", { game_id: "g-a" }, { rows: [amy], book }) as { spread: number; total: number };
+  assert.equal(game.spread, -3.5);
+  assert.equal(game.total, 226.5);
+  const saved = runPickTool("carson_book", {}, { rows: [amy], book });
+  assert.deepEqual(saved, book);
 });

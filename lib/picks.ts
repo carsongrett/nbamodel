@@ -229,22 +229,163 @@ export function carsonBook(db: Database, limit = 40): BookBet[] {
   return listed.slice(0, limit);
 }
 
-export function pickPrompt(date: string, rows: readonly PickSlateRow[], book: readonly BookBet[] = []): { system: string; user: string } {
+const MAX_AGENT_ROUNDS = 4;
+const AGENT_TURN_MS = 20000;
+
+export const PICK_TOOL_NAMES = ["list_slate", "player_row", "carson_book", "game_card", "submit_picks"] as const;
+
+export type PickToolContext = {
+  rows: readonly PickSlateRow[];
+  book: readonly BookBet[];
+};
+
+function compactSlateRow(row: PickSlateRow) {
+  return {
+    playerId: row.playerId,
+    gameId: row.gameId,
+    player: row.player,
+    team: row.team,
+    opp: row.opp,
+    position: row.position,
+    stat: row.stat,
+    impliedSide: row.impliedSide,
+    tags: row.tags,
+    existingUnits: row.existingUnits,
+  };
+}
+
+export function pickTools(): { name: string; description: string; input_schema: Record<string, unknown> }[] {
+  return [
+    {
+      name: "list_slate",
+      description: "Eligible player-stat rows on tonight's slate: names, teams, tags, implied side. Not ranked by delta. Does not include projection, line, minutes, last-15, spread, or total. Call player_row and game_card for those.",
+      input_schema: { type: "object", properties: {}, additionalProperties: false },
+    },
+    {
+      name: "player_row",
+      description: "One player's board numbers for this game: projection, line, delta, minutes, last-15 mpg/ppg, odds, tags. No usage, FGA, or defense unless those fields exist, and they do not.",
+      input_schema: {
+        type: "object",
+        properties: {
+          player_id: { type: "string" },
+          game_id: { type: "string" },
+          player_name: { type: "string" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "carson_book",
+      description: "Carson's saved bets: stats, over vs under, units, players, teams, lines, results if graded. Context, not weights. Optional player_name filter.",
+      input_schema: {
+        type: "object",
+        properties: { player_name: { type: "string" } },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "game_card",
+      description: "One game's spread, total, tip, and lineup tags already on the board. No invented matchup color.",
+      input_schema: {
+        type: "object",
+        properties: { game_id: { type: "string" } },
+        required: ["game_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "submit_picks",
+      description: "Finish. 3 to 6 favorites. why must cite tools you actually called. Not a recap of projection vs line, minutes, or last-15. Not hype.",
+      input_schema: {
+        type: "object",
+        properties: {
+          picks: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                player_id: { type: "string" },
+                game_id: { type: "string" },
+                player_name: { type: "string" },
+                stat: { type: "string", enum: ["points", "rebounds", "points_rebounds"] },
+                side: { type: "string", enum: ["over", "under"] },
+                line: { type: "number" },
+                units: { type: "number" },
+                why: { type: "string" },
+              },
+              required: ["stat", "side", "units", "why"],
+            },
+          },
+        },
+        required: ["picks"],
+        additionalProperties: false,
+      },
+    },
+  ];
+}
+
+export function runPickTool(name: string, input: Record<string, unknown>, ctx: PickToolContext): unknown {
+  if (name === "list_slate") {
+    return ctx.rows.filter(rowEligible).map(compactSlateRow);
+  }
+  if (name === "player_row") {
+    const playerId = typeof input.player_id === "string" ? input.player_id : "";
+    const gameId = typeof input.game_id === "string" ? input.game_id : "";
+    const nameKey = typeof input.player_name === "string" ? normalizePersonName(input.player_name) : "";
+    let matches = ctx.rows.filter((row) => {
+      if (playerId && row.playerId !== playerId) return false;
+      if (gameId && row.gameId !== gameId) return false;
+      if (nameKey && normalizePersonName(row.player) !== nameKey) return false;
+      return Boolean(playerId || nameKey);
+    });
+    const playerIds = [...new Set(matches.map((row) => row.playerId))];
+    if (playerIds.length !== 1) return { error: "Need one player. Pass player_id and game_id from list_slate." };
+    if (!gameId) {
+      const games = [...new Set(matches.map((row) => row.gameId))];
+      if (games.length !== 1) return { error: "Need game_id for this player." };
+      matches = matches.filter((row) => row.gameId === games[0]);
+    }
+    return matches;
+  }
+  if (name === "carson_book") {
+    const nameKey = typeof input.player_name === "string" ? normalizePersonName(input.player_name) : "";
+    if (!nameKey) return ctx.book;
+    return ctx.book.filter((bet) => normalizePersonName(bet.player) === nameKey);
+  }
+  if (name === "game_card") {
+    const gameId = typeof input.game_id === "string" ? input.game_id : "";
+    const inGame = ctx.rows.filter((row) => row.gameId === gameId);
+    if (inGame.length === 0) return { error: "No game with that id." };
+    const first = inGame[0];
+    const tags = [...new Set(inGame.flatMap((row) => row.tags))];
+    return {
+      gameId,
+      teams: [...new Set(inGame.flatMap((row) => [row.team, row.opp]))],
+      spread: first.spread,
+      total: first.total,
+      tip: first.tip,
+      tags,
+    };
+  }
+  if (name === "submit_picks") {
+    return { ok: true };
+  }
+  return { error: `Unknown tool ${name}.` };
+}
+
+export function pickPrompt(date: string): { system: string; user: string } {
   const system = [
-    "You pick NBA player-prop unit bets from a structured slate.",
-    "Carson's book is his actual saved bets: stats, over vs under, units, players, teams, and results when graded. That is how you know him. It is context, not weights, multipliers, or a ranking script.",
-    "Do not auto-pick the biggest deltas. Do not write a math brief.",
-    "Name your own favorite unit bets. You may disagree with how Carson usually bets.",
-    "The why is one short take for Carson, grounded in the slate data and his book. Sharp. His own mind. Why this one versus the rest of the slate.",
-    "Do not write a punchy aside after a dash. Do not use hype such as disrespectful, sneaky value, books haven't caught up, or running it back.",
-    "Do not invent defense, role, or matchup color that is not on the board. Do not invent news, injuries, quotes, or numbers.",
-    "Do not restate the projection, line, delta, minutes, last-15, spread, or total in the why. Those numbers stay in the row data. They must not be the writeup.",
-    "Skip every row tagged Out or Blocked. Do not bet those.",
-    "Return a small set, 3 to 6 picks. Each pick needs player_id, game_id, player_name, stat (points, rebounds, or points_rebounds), side (over or under), line, units, and why.",
-    "Use the slate line. Suggested units must be a positive number, at most 5.",
-    "Return a JSON array and nothing else. If nothing qualifies, return [].",
+    "You are a tool-using agent picking NBA player-prop unit bets.",
+    "Think. Inspect with tools. Compare. Then submit_picks. Do not invent a sentence without looking.",
+    "Tools read the store only: list_slate, player_row, carson_book, game_card. There is no usage, FGA, or defense field. Do not invent news, injuries, quotes, numbers, or role/matchup color that a tool did not return.",
+    "Carson's book is his actual saved bets. That is how you know him. Context, not weights, multipliers, or a ranking script.",
+    "Do not auto-pick the biggest deltas. Do not write a math brief. Name your own favorites. You may disagree with how he usually bets.",
+    "The why is one short take that cites what you actually looked at: a player_row, a game_card, or his book. Why this one versus the rest of the slate.",
+    "Do not write a punchy aside after a dash. Do not use hype such as disrespectful, sneaky value, books haven't caught up, running it back, running the show, or more aggressive in a system.",
+    "Do not restate the projection, line, delta, minutes, last-15, spread, or total as the writeup. Those numbers stay in the row. They must not be the why.",
+    "Skip Out and Blocked. Use the slate line. Units a positive number, at most 5. Submit 3 to 6 picks, or [] if nothing qualifies.",
   ].join(" ");
-  const user = `Slate date ${date}.\nCarson's book:\n${JSON.stringify(book)}\nRows:\n${JSON.stringify(rows)}`;
+  const user = `Slate date ${date}. Use tools to inspect, then submit_picks.`;
   return { system, user };
 }
 
@@ -307,7 +448,7 @@ export function restatesWriteup(text: string, row: PickSlateRow): boolean {
   return false;
 }
 
-const HYPE = /\bdisrespectful\b|\bsneaky value\b|books haven['’]t caught up|\brunning it back\b/i;
+const HYPE = /\bdisrespectful\b|\bsneaky value\b|books haven['’]t caught up|\brunning it back\b|\brunning the show\b|\bmore aggressive\b|\bin the system\b|\bin \w+'s system\b/i;
 
 /** True when the why is a punchy aside or hype instead of a grounded take. */
 export function hypeWriteup(text: string): boolean {
@@ -432,16 +573,36 @@ function anthropicUrl(): string {
   return (process.env.ANTHROPIC_API_BASE_URL || "https://api.anthropic.com").replace(/\/$/, "") + "/v1/messages";
 }
 
-export async function requestPicks(rows: readonly PickSlateRow[], date: string, book: readonly BookBet[] = []): Promise<PicksResult> {
-  const key = anthropicKey();
-  if (!key) {
-    return {
-      source: "mock",
-      picks: mockPicks(rows),
-      message: "No Anthropic key. Mock picks only. Accept a pick to save it.",
-    };
+type ToolUse = { id: string; name: string; input: Record<string, unknown> };
+
+function toolUses(body: unknown): ToolUse[] {
+  if (!body || typeof body !== "object") return [];
+  const content = (body as { content?: unknown }).content;
+  if (!Array.isArray(content)) return [];
+  const used: ToolUse[] = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    const item = part as { type?: unknown; id?: unknown; name?: unknown; input?: unknown };
+    if (item.type !== "tool_use" || typeof item.id !== "string" || typeof item.name !== "string") continue;
+    const input = item.input && typeof item.input === "object" && !Array.isArray(item.input)
+      ? item.input as Record<string, unknown>
+      : {};
+    used.push({ id: item.id, name: item.name, input });
   }
-  const prompt = pickPrompt(date, rows, book);
+  return used;
+}
+
+function assistantContent(body: unknown): unknown {
+  if (!body || typeof body !== "object") return [];
+  const content = (body as { content?: unknown }).content;
+  return Array.isArray(content) ? content : [];
+}
+
+async function anthropicTurn(
+  key: string,
+  prompt: { system: string; user: string },
+  messages: unknown[],
+): Promise<unknown> {
   let response: Response;
   try {
     response = await fetch(anthropicUrl(), {
@@ -453,11 +614,12 @@ export async function requestPicks(rows: readonly PickSlateRow[], date: string, 
       },
       body: JSON.stringify({
         model: anthropicModel(),
-        max_tokens: 4096,
+        max_tokens: 2048,
         system: prompt.system,
-        messages: [{ role: "user", content: prompt.user }],
+        tools: pickTools(),
+        messages,
       }),
-      signal: AbortSignal.timeout(90000),
+      signal: AbortSignal.timeout(AGENT_TURN_MS),
     });
   } catch (error) {
     const detail = error instanceof Error ? error.message : "Anthropic request failed.";
@@ -470,16 +632,57 @@ export async function requestPicks(rows: readonly PickSlateRow[], date: string, 
       : response.statusText;
     throw new Error(`Anthropic returned ${response.status}: ${detail}`);
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(stripFence(responseText(body)));
-  } catch {
-    throw new Error("Anthropic did not return a JSON list of picks.");
+  return body;
+}
+
+function parseSubmitted(input: Record<string, unknown>): unknown {
+  return Array.isArray(input.picks) ? input.picks : [];
+}
+
+export async function requestPicks(rows: readonly PickSlateRow[], date: string, book: readonly BookBet[] = []): Promise<PicksResult> {
+  const key = anthropicKey();
+  if (!key) {
+    return {
+      source: "mock",
+      picks: mockPicks(rows),
+      message: "No Anthropic key. Mock picks only. Accept a pick to save it.",
+    };
+  }
+  const prompt = pickPrompt(date);
+  const ctx: PickToolContext = { rows, book };
+  const messages: unknown[] = [{ role: "user", content: prompt.user }];
+  let submitted: unknown = null;
+  for (let round = 0; round < MAX_AGENT_ROUNDS; round += 1) {
+    const body = await anthropicTurn(key, prompt, messages);
+    const used = toolUses(body);
+    if (used.length === 0) {
+      try {
+        submitted = JSON.parse(stripFence(responseText(body)));
+      } catch {
+        submitted = null;
+      }
+      break;
+    }
+    const results: { type: "tool_result"; tool_use_id: string; content: string }[] = [];
+    for (const use of used) {
+      if (use.name === "submit_picks") submitted = parseSubmitted(use.input);
+      results.push({
+        type: "tool_result",
+        tool_use_id: use.id,
+        content: JSON.stringify(runPickTool(use.name, use.input, ctx)),
+      });
+    }
+    messages.push({ role: "assistant", content: assistantContent(body) });
+    messages.push({ role: "user", content: results });
+    if (submitted != null) break;
+  }
+  if (submitted == null) {
+    throw new Error("The pick agent did not submit picks.");
   }
   return {
     source: "anthropic",
-    picks: acceptPicks(parsed, rows),
-    message: "Claude Opus picks. Accept a pick to save it.",
+    picks: acceptPicks(submitted, rows),
+    message: "Claude Opus agent picks. Accept a pick to save it.",
   };
 }
 

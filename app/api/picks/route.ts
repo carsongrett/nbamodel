@@ -6,6 +6,7 @@ import type { LineupTeam } from "../../../lib/sources/rotowire-lineups";
 import { updateDatabase } from "../../../lib/store";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 function readLineups(value: unknown): LineupTeam[] | null {
   if (!Array.isArray(value)) return null;
