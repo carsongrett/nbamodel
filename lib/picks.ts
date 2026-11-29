@@ -235,9 +235,10 @@ export function pickPrompt(date: string, rows: readonly PickSlateRow[], book: re
     "Carson's book is his actual saved bets: stats, over vs under, units, players, teams, and results when graded. That is how you know him. It is context, not weights, multipliers, or a ranking script.",
     "Do not auto-pick the biggest deltas. Do not write a math brief.",
     "Name your own favorite unit bets. You may disagree with how Carson usually bets.",
-    "The why is a take for Carson, like a handicapper talking to him: a view, a hesitation, why this one versus the rest of the slate. Short. Opinionated. One or two sentences.",
+    "The why is one short take for Carson, grounded in the slate data and his book. Sharp. His own mind. Why this one versus the rest of the slate.",
+    "Do not write a punchy aside after a dash. Do not use hype such as disrespectful, sneaky value, books haven't caught up, or running it back.",
+    "Do not invent defense, role, or matchup color that is not on the board. Do not invent news, injuries, quotes, or numbers.",
     "Do not restate the projection, line, delta, minutes, last-15, spread, or total in the why. Those numbers stay in the row data. They must not be the writeup.",
-    "Do not invent news, injuries, quotes, or numbers.",
     "Skip every row tagged Out or Blocked. Do not bet those.",
     "Return a small set, 3 to 6 picks. Each pick needs player_id, game_id, player_name, stat (points, rebounds, or points_rebounds), side (over or under), line, units, and why.",
     "Use the slate line. Suggested units must be a positive number, at most 5.",
@@ -306,6 +307,16 @@ export function restatesWriteup(text: string, row: PickSlateRow): boolean {
   return false;
 }
 
+const HYPE = /\bdisrespectful\b|\bsneaky value\b|books haven['’]t caught up|\brunning it back\b/i;
+
+/** True when the why is a punchy aside or hype instead of a grounded take. */
+export function hypeWriteup(text: string): boolean {
+  if (HYPE.test(text)) return true;
+  if (/[—–]/.test(text)) return true;
+  if (/\s-\s/.test(text)) return true;
+  return false;
+}
+
 function unitsValue(value: unknown): number | null {
   const units = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
   if (!Number.isFinite(units) || units <= 0 || units > MAX_UNITS) return null;
@@ -349,6 +360,7 @@ export function acceptPicks(payload: unknown, rows: readonly PickSlateRow[]): Pr
     }
     if (!rowEligible(row)) continue;
     if (restatesWriteup(why, row)) continue;
+    if (hypeWriteup(why)) continue;
     if (!finite(row.line) || (typeof raw.line === "number" && Number.isFinite(raw.line) && !sameLine(raw.line, row.line))) continue;
     const key = pickKey(row);
     if (seen.has(key)) continue;
