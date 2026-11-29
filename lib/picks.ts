@@ -1,4 +1,4 @@
-import { edgeAndPick, type PickSide, type SlateGame, type SlateView } from "./engine";
+import { edgeAndPick, gradeResult, idsEqual, type Actual, type Database, type PickSide, type SlateGame, type SlateView, type Stat } from "./engine";
 import { lastFifteenMpg, lastFifteenPpg, type HomeworkLog } from "./homework";
 import { normalizePersonName } from "./sources/names";
 import { projectDir, projectEnvValue } from "./sources/env-file";
@@ -54,6 +54,18 @@ export type PicksResult = {
   source: PicksSource;
   picks: ProposedPick[];
   message: string;
+};
+
+/** Carson's saved book. Context for the model, not weights. */
+export type BookBet = {
+  date: string;
+  player: string;
+  team: string;
+  stat: Stat;
+  side: "over" | "under" | null;
+  units: number;
+  line: number | null;
+  result: "win" | "loss" | "push" | "pending" | "dnp" | null;
 };
 
 const OUT_TAGS = new Set(["Out", "Out for season"]);
@@ -171,20 +183,67 @@ export function rowEligible(row: PickSlateRow): boolean {
   return true;
 }
 
-export function pickPrompt(date: string, rows: readonly PickSlateRow[]): { system: string; user: string } {
+function bookActual(actual: Actual | null, stat: Stat): number | null {
+  if (!actual || actual.dnp) return null;
+  if (stat === "points") return actual.points;
+  if (stat === "rebounds") return actual.rebounds;
+  if (actual.points == null || actual.rebounds == null) return null;
+  return actual.points + actual.rebounds;
+}
+
+function bookResult(grade: string): BookBet["result"] {
+  if (grade === "win" || grade === "loss" || grade === "push" || grade === "dnp") return grade;
+  if (grade === "unresolved") return "pending";
+  return null;
+}
+
+/** Recent saved bets from the store. Empty when he has not saved any. */
+export function carsonBook(db: Database, limit = 40): BookBet[] {
+  const listed: BookBet[] = [];
+  for (const row of db.pregame) {
+    const units = row.units;
+    if (units == null || !(units > 0)) continue;
+    const player = db.players.find((item) => idsEqual(item.playerId, row.playerId));
+    const game = db.games.find((item) => idsEqual(item.gameId, row.gameId));
+    const actual = db.actuals.find((item) => idsEqual(item.playerId, row.playerId) && idsEqual(item.gameId, row.gameId)) ?? null;
+    const graded = gradeResult({
+      projection: row.projection,
+      line: row.line,
+      actual: bookActual(actual, row.stat),
+      dnp: actual?.dnp ?? false,
+      gameFinal: game?.status === "final",
+    });
+    const side = edgeAndPick(row.projection, row.line).pick;
+    listed.push({
+      date: row.slateDate,
+      player: player?.displayName ?? row.playerId,
+      team: player?.teamId ?? "",
+      stat: row.stat,
+      side: side === "over" || side === "under" ? side : null,
+      units,
+      line: finite(row.line) ? row.line : null,
+      result: bookResult(graded.grade),
+    });
+  }
+  listed.sort((a, b) => b.date.localeCompare(a.date) || a.player.localeCompare(b.player) || a.stat.localeCompare(b.stat));
+  return listed.slice(0, limit);
+}
+
+export function pickPrompt(date: string, rows: readonly PickSlateRow[], book: readonly BookBet[] = []): { system: string; user: string } {
   const system = [
     "You pick NBA player-prop unit bets from a structured slate.",
-    "Carson looks at last-15 minutes and points, SportsLine minutes as published, lineup tags, spread, total, and injury notes. He often sizes 1 to 3 units. That is background, not a script.",
-    "Do not turn those habits into multipliers, weights, or a ranking formula.",
-    "Do not auto-pick the biggest deltas.",
+    "Carson's book is his actual saved bets: stats, over vs under, units, players, teams, and results when graded. That is how you know him. It is context, not weights, multipliers, or a ranking script.",
+    "Do not auto-pick the biggest deltas. Do not write a math brief.",
     "Name your own favorite unit bets. You may disagree with how Carson usually bets.",
-    "Use only the numbers and tags in this slate. Do not invent news, injuries, quotes, or numbers.",
+    "The why is a take for Carson, like a handicapper talking to him: a view, a hesitation, why this one versus the rest of the slate. Short. Opinionated. One or two sentences.",
+    "Do not restate the projection, line, delta, minutes, last-15, spread, or total in the why. Those numbers stay in the row data. They must not be the writeup.",
+    "Do not invent news, injuries, quotes, or numbers.",
     "Skip every row tagged Out or Blocked. Do not bet those.",
-    "Return a small set, 3 to 6 picks. Each pick needs player_id, game_id, player_name, stat (points, rebounds, or points_rebounds), side (over or under), line, units, and why (one or two short sentences from the slate data).",
+    "Return a small set, 3 to 6 picks. Each pick needs player_id, game_id, player_name, stat (points, rebounds, or points_rebounds), side (over or under), line, units, and why.",
     "Use the slate line. Suggested units must be a positive number, at most 5.",
     "Return a JSON array and nothing else. If nothing qualifies, return [].",
   ].join(" ");
-  const user = `Slate date ${date}. Rows:\n${JSON.stringify(rows)}`;
+  const user = `Slate date ${date}.\nCarson's book:\n${JSON.stringify(book)}\nRows:\n${JSON.stringify(rows)}`;
   return { system, user };
 }
 
@@ -213,6 +272,38 @@ function whyText(value: unknown): string | null {
   const trimmed = value.replace(/\s+/g, " ").trim();
   if (!trimmed || !/[A-Za-z]/.test(trimmed)) return null;
   return trimmed.length > 280 ? `${trimmed.slice(0, 277).trimEnd()}…` : trimmed;
+}
+
+function numToken(value: number): string {
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function mentionsNum(text: string, value: number): boolean {
+  const token = escapeRegExp(numToken(value));
+  return new RegExp(`(?<![0-9.])${token}(?![0-9])`).test(text);
+}
+
+/** True when the why recaps board numbers Carson can already see. */
+export function restatesWriteup(text: string, row: PickSlateRow): boolean {
+  if (finite(row.projection) && finite(row.line) && mentionsNum(text, row.projection) && mentionsNum(text, row.line)) return true;
+  if (finite(row.line) && mentionsNum(text, row.line) && /\blines?\b/i.test(text)) return true;
+  if (finite(row.projection) && mentionsNum(text, row.projection) && /\bproj(ection)?s?\b/i.test(text)) return true;
+  if (finite(row.delta) && Math.abs(row.delta) >= 0.05) {
+    const delta = escapeRegExp(numToken(Math.abs(row.delta)));
+    if (new RegExp(`[+\\-−]\\s*${delta}\\b`).test(text)) return true;
+    if (mentionsNum(text, row.delta) && /\bdeltas?\b/i.test(text)) return true;
+  }
+  if (finite(row.minutes) && mentionsNum(text, row.minutes) && /\bminutes?\b|\bmins?\b/i.test(text)) return true;
+  if (finite(row.last15Mpg) && mentionsNum(text, row.last15Mpg) && /\bmpg\b|last[- ]?15/i.test(text)) return true;
+  if (finite(row.last15Ppg) && mentionsNum(text, row.last15Ppg) && /\bppg\b|last[- ]?15/i.test(text)) return true;
+  if (finite(row.spread) && mentionsNum(text, Math.abs(row.spread)) && /\bspread\b/i.test(text)) return true;
+  if (finite(row.total) && mentionsNum(text, row.total) && /\btotals?\b/i.test(text)) return true;
+  return false;
 }
 
 function unitsValue(value: unknown): number | null {
@@ -257,6 +348,7 @@ export function acceptPicks(payload: unknown, rows: readonly PickSlateRow[]): Pr
       row = matches[0];
     }
     if (!rowEligible(row)) continue;
+    if (restatesWriteup(why, row)) continue;
     if (!finite(row.line) || (typeof raw.line === "number" && Number.isFinite(raw.line) && !sameLine(raw.line, row.line))) continue;
     const key = pickKey(row);
     if (seen.has(key)) continue;
@@ -320,19 +412,15 @@ export function mockPicks(rows: readonly PickSlateRow[], limit = 4): ProposedPic
   }));
 }
 
-function mockWhy(row: PickSlateRow): string {
-  const minutes = finite(row.minutes) ? ` SportsLine minutes ${row.minutes}.` : "";
-  const recent = finite(row.last15Mpg) || finite(row.last15Ppg)
-    ? ` Last 15 ${[finite(row.last15Mpg) ? `${row.last15Mpg} mpg` : null, finite(row.last15Ppg) ? `${row.last15Ppg} ppg` : null].filter(Boolean).join(", ")}.`
-    : "";
-  return `Mock pick from the loaded slate, not ranked by delta.${minutes}${recent}`.trim();
+function mockWhy(_row: PickSlateRow): string {
+  return "Mock take for local use. Not a recap of the board numbers.";
 }
 
 function anthropicUrl(): string {
   return (process.env.ANTHROPIC_API_BASE_URL || "https://api.anthropic.com").replace(/\/$/, "") + "/v1/messages";
 }
 
-export async function requestPicks(rows: readonly PickSlateRow[], date: string): Promise<PicksResult> {
+export async function requestPicks(rows: readonly PickSlateRow[], date: string, book: readonly BookBet[] = []): Promise<PicksResult> {
   const key = anthropicKey();
   if (!key) {
     return {
@@ -341,7 +429,7 @@ export async function requestPicks(rows: readonly PickSlateRow[], date: string):
       message: "No Anthropic key. Mock picks only. Accept a pick to save it.",
     };
   }
-  const prompt = pickPrompt(date, rows);
+  const prompt = pickPrompt(date, rows, book);
   let response: Response;
   try {
     response = await fetch(anthropicUrl(), {

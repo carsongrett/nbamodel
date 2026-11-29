@@ -1,7 +1,7 @@
 import { buildSlate } from "../../../lib/engine";
 import { priorGames } from "../../../lib/homework";
 import { fail, readJson, respond, todayOr } from "../../../lib/http";
-import { hasSlateLines, requestPicks, slateRowsForPicks } from "../../../lib/picks";
+import { carsonBook, hasSlateLines, requestPicks, slateRowsForPicks } from "../../../lib/picks";
 import type { LineupTeam } from "../../../lib/sources/rotowire-lineups";
 import { updateDatabase } from "../../../lib/store";
 
@@ -32,7 +32,7 @@ export async function POST(request: Request) {
       if (!hasSlateLines(rows)) {
         return { result: fail("Load Projections and Lines first.") };
       }
-      const result = await requestPicks(rows, date);
+      const result = await requestPicks(rows, date, carsonBook(db));
       return {
         result: {
           ok: true as const,
