@@ -7,11 +7,13 @@ import { priorGames } from "../lib/homework.ts";
 import {
   acceptPicks,
   anthropicKey,
+  carsonBook,
   hasSlateLines,
   mockPicks,
   pickAlreadySaved,
   pickPrompt,
   requestPicks,
+  restatesWriteup,
   rowEligible,
   slateRowsForPicks,
   type PickSlateRow,
@@ -84,6 +86,7 @@ test("select picks is a Today action and Accept uses the existing bet save", () 
   assert.doesNotMatch(route, /setBetUnits/);
   assert.doesNotMatch(picksSource, /setBetUnits/);
   assert.doesNotMatch(picksSource, /dvpPointsStrength|minutesPointsStrength/);
+  assert.match(route, /carsonBook\(db\)/);
 });
 
 test("slate rows carry board numbers and tags, not invented news", () => {
@@ -181,7 +184,7 @@ test("Out and Blocked rows are not eligible and cannot be accepted", () => {
   const accepted = acceptPicks([
     { player_id: "blocked", game_id: "g1", player_name: "Blocked Player", stat: "points", side: "over", line: 20, units: 1, why: "Huge delta." },
     { player_id: "out", game_id: "g1", player_name: "Out Player", stat: "points", side: "over", line: 20, units: 1, why: "Huge delta." },
-    { player_id: "open", game_id: "g1", player_name: "Open Player", stat: "points", side: "under", line: 20, units: 1.5, why: "Minutes hold and the total is high enough." },
+    { player_id: "open", game_id: "g1", player_name: "Open Player", stat: "points", side: "under", line: 20, units: 1.5, why: "I'd rather have the under here than chase the rest of this slate." },
   ], [open, blocked, out]);
   assert.deepEqual(accepted.map((row) => row.playerName), ["Open Player"]);
   assert.equal(accepted[0]?.side, "under");
@@ -212,17 +215,34 @@ test("mock picks are not the biggest deltas", () => {
   })), "", 3);
   assert.equal(biggest[0]?.playerName, "Zed Huge");
   assert.notDeepEqual(names, biggest.map((row) => row.playerName));
-  assert.equal(mock.every((row) => row.why.includes("not ranked by delta")), true);
+  assert.equal(mock.every((row) => !/\d/.test(row.why)), true);
+  assert.equal(mock.every((row) => /not a recap/i.test(row.why)), true);
 });
 
-test("the prompt treats Carson taste as context and forbids delta ranking and multipliers", () => {
-  const prompt = pickPrompt(DATE, [pickRow()]);
-  assert.match(prompt.system, /background, not a script/);
-  assert.match(prompt.system, /Do not turn those habits into multipliers/);
+test("the prompt treats Carson's book as context and bans recapping the row", () => {
+  const book = [{
+    date: "2026-11-04",
+    player: "Myles Turner",
+    team: "MIL",
+    stat: "points" as const,
+    side: "under" as const,
+    units: 2,
+    line: 11.5,
+    result: "loss" as const,
+  }];
+  const prompt = pickPrompt(DATE, [pickRow()], book);
+  assert.match(prompt.system, /Carson's book is his actual saved bets/);
+  assert.match(prompt.system, /context, not weights, multipliers/);
   assert.match(prompt.system, /Do not auto-pick the biggest deltas/);
+  assert.match(prompt.system, /Do not write a math brief/);
   assert.match(prompt.system, /You may disagree/);
+  assert.match(prompt.system, /handicapper talking to him/);
+  assert.match(prompt.system, /Do not restate the projection, line, delta, minutes, last-15, spread, or total/);
+  assert.match(prompt.system, /must not be the writeup/);
   assert.match(prompt.system, /Do not invent news/);
   assert.match(prompt.system, /Skip every row tagged Out or Blocked/);
+  assert.match(prompt.user, /Carson's book/);
+  assert.match(prompt.user, /Myles Turner/);
   assert.match(prompt.user, /Amy Small/);
   assert.match(prompt.user, /"last15Mpg":32/);
   assert.doesNotMatch(prompt.system, /edge \*|delta \*|multiply the/i);
@@ -267,24 +287,38 @@ test("a configured key calls Claude Opus and keeps only valid picks", withAnthro
       content: [{
         type: "text",
         text: JSON.stringify([
-          { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 20, units: 2, why: "Minutes and last-15 points both hold." },
+          { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 20, units: 2, why: "I'd take Amy over the rest of this slate — the role is real tonight, even if you usually pass on this name." },
+          { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 20, units: 2, why: "Projection 20.5 vs the 20 line, starting, 33 minutes, last-15 18 PPG." },
           { player_id: "out", game_id: "g-a", player_name: "Out Player", stat: "points", side: "over", line: 20, units: 2, why: "Skip me." },
           { player_id: "amy", game_id: "g-a", player_name: "Amy Small", stat: "points", side: "over", line: 99, units: 2, why: "Wrong line." },
         ]),
       }],
     }), { status: 200, headers: { "Content-Type": "application/json" } });
   };
-  const result = await requestPicks(rows, DATE);
+  const result = await requestPicks(rows, DATE, [{
+    date: "2026-11-04",
+    player: "Myles Turner",
+    team: "MIL",
+    stat: "points",
+    side: "under",
+    units: 2,
+    line: 11.5,
+    result: "loss",
+  }]);
   assert.equal(result.source, "anthropic");
   assert.equal(requests.length, 1);
   assert.match(requests[0].url, /\/v1\/messages$/);
   const headers = new Headers(requests[0].init?.headers);
   assert.equal(headers.get("x-api-key"), "test-key");
-  const body = JSON.parse(String(requests[0].init?.body)) as { model: string; system: string };
+  const body = JSON.parse(String(requests[0].init?.body)) as { model: string; system: string; messages: { content: string }[] };
   assert.equal(body.model, "claude-opus-4-5");
   assert.match(body.system, /Do not auto-pick the biggest deltas/);
+  assert.match(body.system, /must not be the writeup/);
+  assert.match(body.messages[0]?.content ?? "", /Carson's book/);
+  assert.match(body.messages[0]?.content ?? "", /Myles Turner/);
   assert.deepEqual(result.picks.map((row) => row.playerName), ["Amy Small"]);
   assert.equal(result.picks[0]?.units, 2);
+  assert.match(result.picks[0]?.why ?? "", /I'd take Amy/);
   assert.equal(JSON.stringify(result).includes("test-key"), false);
 }));
 
@@ -306,4 +340,76 @@ test("an already saved bet is not rewritten by Accept", () => {
   }), true);
   assert.match(today, /That bet is already saved/);
   assert.match(panel, /pick\.existingUnits != null && pick\.existingUnits > 0/);
+});
+
+test("a writeup that recaps the board row is dropped", () => {
+  const turner = pickRow({
+    player: "Myles Turner",
+    playerId: "turner",
+    projection: 16.5,
+    line: 10.5,
+    delta: 6,
+    minutes: 28,
+    last15Ppg: 8,
+    last15Mpg: 26,
+    impliedSide: "over",
+  });
+  assert.equal(restatesWriteup("16.5 vs 10.5, starting, 28 minutes, last-15 8 PPG.", turner), true);
+  assert.equal(restatesWriteup("I'd fade the rest of this slate for Turner. Role is there; the hesitation is the recent scoring.", turner), false);
+  const accepted = acceptPicks([
+    { player_id: "turner", game_id: "g1", player_name: "Myles Turner", stat: "points", side: "over", line: 10.5, units: 1, why: "16.5 vs 10.5, starting, 28 minutes, last-15 8 PPG." },
+    { player_id: "turner", game_id: "g1", player_name: "Myles Turner", stat: "points", side: "over", line: 10.5, units: 2, why: "I'd fade the rest of this slate for Turner. Role is there; the hesitation is the recent scoring." },
+  ], [turner]);
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0]?.units, 2);
+  assert.match(accepted[0]?.why ?? "", /fade the rest/);
+});
+
+test("Carson's book is his saved bets, not weights", () => {
+  const db = emptyDatabase();
+  db.players = [
+    { playerId: "turner", displayName: "Myles Turner", teamId: "MIL", position: "C", season: CURRENT_SEASON },
+    { playerId: "book", displayName: "Devin Booker", teamId: "PHX", position: "SG", season: CURRENT_SEASON },
+  ];
+  db.games = [
+    { gameId: "final", season: CURRENT_SEASON, gameDate: "2026-11-04", homeTeamId: "MIL", awayTeamId: "IND", status: "final" },
+    { gameId: "later", season: CURRENT_SEASON, gameDate: DATE, homeTeamId: "PHX", awayTeamId: "LAL", status: "scheduled" },
+  ];
+  const saved = (playerId: string, gameId: string, date: string, projection: number, line: number, units: number, stat: "points" | "rebounds" = "points") => ({
+    playerId,
+    gameId,
+    stat,
+    slateDate: date,
+    baseline: projection,
+    projection,
+    minutes: 30,
+    adjustments: [] as const,
+    flags: [] as string[],
+    line,
+    overOdds: null,
+    underOdds: null,
+    units,
+    savedAt: "2026-11-05T18:00:00Z",
+    sourcesUsed: ["sportsline"],
+  });
+  db.pregame = [
+    saved("turner", "final", "2026-11-04", 12, 11.5, 2),
+    saved("book", "later", DATE, 27, 25.5, 1.5),
+    saved("book", "later", DATE, 27, 25.5, 0),
+  ];
+  db.actuals = [{
+    playerId: "turner",
+    gameId: "final",
+    season: CURRENT_SEASON,
+    dnp: false,
+    points: 8,
+    rebounds: 6,
+    sourceTimestamp: "2026-11-05T04:00:00Z",
+  }];
+  const book = carsonBook(db);
+  assert.deepEqual(book, [
+    { date: DATE, player: "Devin Booker", team: "PHX", stat: "points", side: "over", units: 1.5, line: 25.5, result: "pending" },
+    { date: "2026-11-04", player: "Myles Turner", team: "MIL", stat: "points", side: "over", units: 2, line: 11.5, result: "loss" },
+  ]);
+  assert.equal("projection" in book[0], false);
 });
